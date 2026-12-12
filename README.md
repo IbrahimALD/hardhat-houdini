@@ -1,0 +1,104 @@
+# Hardhat — structural analysis inside Houdini
+
+**Free.** Hardhat checks whether a structure holds, directly on Houdini geometry:
+trusses, beams and frames, shells and solids. Drop it on your model, mark the
+supports, set the loads and read the verdict: **HOLDS**, **TOO FLEXIBLE** or **FAILS**, and why.
+
+No coding and no export to engineering software. Stress, deflection and buckling
+come back as colours on the model and a plain-language report.
+
+![Tower of Light - Hardhat result](docs/images/tower.jpg)
+
+## Who it is for
+
+Architects, computational designers, civil engineers and anyone in construction
+who wants to check a structure **while designing it**, so ideas can be tested and
+problems caught early, before a full engineering model exists.
+
+## What it checks
+
+- **Structure types:** truss, beam/frame, shell (plates, vaults, towers), solid (tetrahedral meshes)
+- **Loads:** self-weight, extra dead load, floor/snow area loads, point loads (Hardhat Load node),
+  wind pressure that grows with height (EN 1991-1-4, terrain categories)
+- **Combinations:** up to 26 EN 1990 load combinations, including wind both ways and uplift
+- **Steel members (EN 1993):** tension, compression buckling, lateral-torsional buckling, shear, N+M interaction
+- **Timber (EN 1995)** members
+- **Shells and solids:** von Mises stress, concrete cracking and crushing
+- **Stability:** elastic critical factor of the whole structure, shell buckling
+- **Serviceability:** deflection and sway limits
+- **Supports:** reactions, uplift and an equilibrium self-check
+
+## How it works
+
+Hardhat is a Houdini Digital Asset with a structural engine written in Python
+(Houdini's own Python, NumPy and SciPy). The engine source is in [`src/hardhat_engine.py`](src/hardhat_engine.py).
+
+1. Reads the geometry: lines become bars or beams, polygons become shells, tetrahedra become solids.
+   Point groups mark supports and loaded areas. Attributes carry section sizes (`section`) or
+   plate thickness (`thickness_mm`).
+2. Beams and frames are solved by Hardhat's own stiffness-matrix solver.
+   Trusses, shells and solids are written as [CalculiX](http://www.calculix.de/) input files, solved,
+   and the results read back and mapped onto the original points.
+3. Results are written back as point attributes (`stress_MPa`, `disp`, `util`), shown as a colour map
+   with the deformed shape, plus a full report.
+
+The engine was checked against 24 textbook and hand-calculation cases (beams, columns, plates,
+trusses, wind, timber); see section 11 of the [user guide](docs/Hardhat_User_Guide.pdf).
+
+## Install
+
+**Requirements:** Houdini 19.0 or newer (Commercial, Indie or Apprentice).
+TRUSS, SHELL and SOLID also need the free CalculiX solver (BEAM/FRAME needs nothing):
+
+- Windows: [bConverged CalculiX](http://www.bconverged.com/) (found automatically) or any `ccx.exe`
+- Linux: `apt install calculix-ccx`
+- macOS: `brew install calculix-ccx`
+
+**Steps:**
+
+1. Download this repository (or the zip from Releases) and unzip it anywhere.
+2. In Houdini: **Assets > Install Asset Library...** and pick `otls/hardhat.hda`.
+3. In a SOP network press **Tab** and type **Hardhat**.
+4. On the **Solver** tab leave *CalculiX Executable* empty and press **Check CalculiX**.
+   It searches the usual install places and the system PATH. Only if it says "not found",
+   point it at your `ccx.exe` / `ccx.bat`.
+
+Open `examples/Hardhat_Examples.hip` for seven ready-made examples (truss tower, truss bridge,
+beam, two-storey frame, steel plate, shell vault, concrete pier).
+
+## Five rules for a correct result
+
+1. Model in metres, or set **Model Units** (cm / mm / ft / in).
+2. Gravity is −Y. For a Z-up model set *Gravity direction* to (0, 0, −1).
+3. Put a **Fuse SOP** before Hardhat: joints must share points.
+4. Truss/beam = 2-point lines; shell = quads or triangles (15–20 across the span); solid = Tet Conform mesh.
+5. Supports are **point groups**, and every connected piece needs one.
+
+## Case studies
+
+Four real buildings, reconstructed in Houdini and analysed with Hardhat:
+
+| | |
+|---|---|
+| ![Kresge](docs/images/kresge.jpg) | **Kresge Auditorium** (Eero Saarinen, MIT, 1955). Deflections within 13–14 % of a published professional finite-element analysis. |
+| ![Los Manantiales](docs/images/candela.jpg) | **Los Manantiales** (Félix Candela, Mexico City, 1958). Forces collect in the groins, where the real roof has its steel-reinforced beams. |
+| ![Deitingen](docs/images/isler.jpg) | **Deitingen service station** (Heinz Isler, 1968). Shell form-found in Houdini with a hanging cloth, then analysed. |
+| ![Tower of Light](docs/images/tower.jpg) | **Tower of Light** (Tonkin Liu with Arup, Manchester, 2022). Design wind, storm wind and a lighter plate scheme: holds in all three. |
+
+## Scope
+
+Hardhat is a linear-elastic, design-stage tool. It does not cover connections, fatigue,
+vibration, seismic, fire, foundations or reinforcement design, and it does not replace a
+licensed structural engineer on a real project.
+
+## Feedback
+
+Open an issue with your Houdini version, a screenshot of the node and its report,
+and the `.hip` file if something looks wrong.
+
+## Licence
+
+[MIT](LICENSE) © 2026 Ibrahim Alrashed — [ibrahimalrashed.xyz](https://ibrahimalrashed.xyz)
+
+CalculiX is a separate program by Guido Dhondt and Klaus Wittig, distributed under its own licence (GPL);
+it is not included in this repository.

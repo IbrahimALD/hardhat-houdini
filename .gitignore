@@ -1,0 +1,4 @@
+backup/
+*.bak
+__pycache__/
+hardhat_job/
