@@ -31,7 +31,8 @@ problems caught early, before a full engineering model exists.
 ## How it works
 
 Hardhat is a Houdini Digital Asset with a structural engine written in Python
-(Houdini's own Python, NumPy and SciPy). The engine source is in [`src/hardhat_engine.py`](src/hardhat_engine.py).
+(Houdini's own Python and NumPy; nothing extra to install). If SciPy is available it is used to speed up
+large frame and truss models. The engine source is in [`src/hardhat_engine.py`](src/hardhat_engine.py).
 
 1. Reads the geometry: lines become bars or beams, polygons become shells, tetrahedra become solids.
    Point groups mark supports and loaded areas. Attributes carry section sizes (`section`) or

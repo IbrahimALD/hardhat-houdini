@@ -1,5 +1,5 @@
 """
-HARDHAT v2.0  -  structural analyzer for Houdini (structural_analyzer.py)
+HARDHAT v2.0.1  -  structural analyzer for Houdini (structural_analyzer.py)
 Author: Ibrahim Alrashed  |  engine: CalculiX + built-in 3D frame solver
 
 Types  : 0 TRUSS (CalculiX T3D2) | 1 BEAM/FRAME (built-in 12-dof frame solver)
@@ -18,7 +18,168 @@ Linear-elastic static analysis for design-stage checking. Not a certified design
 import os, math, datetime
 import numpy as np
 
-VERSION = "2.0"
+# SciPy is optional. Houdini ships NumPy but not SciPy, so every SciPy call below has a
+# NumPy-only fallback: dense matrices for the frame/truss solvers, union-find for connectivity
+# and a uniform grid for nearest-point searches. With SciPy installed, the sparse paths are used.
+try:
+    import scipy.sparse, scipy.sparse.linalg, scipy.sparse.csgraph, scipy.spatial, scipy.linalg   # noqa: F401
+    HAVE_SCIPY = True
+except Exception:
+    HAVE_SCIPY = False
+DENSE_LIMIT = 6000          # largest frame/truss system (free DOFs) solved densely without SciPy
+BIG_NO_SCIPY = ("This model has %d unknowns, too many to solve without SciPy (limit %d).\n"
+                "Reduce 'beam_segments' or the number of members, or install SciPy into Houdini's Python.")
+
+
+def _assemble(rows, cols, vals, n):
+    """Square matrix from (row, col, value) triplets, duplicates summed: sparse CSR or dense array."""
+    rows = np.concatenate(rows) if isinstance(rows, list) else np.asarray(rows)
+    cols = np.concatenate(cols) if isinstance(cols, list) else np.asarray(cols)
+    vals = np.concatenate(vals) if isinstance(vals, list) else np.asarray(vals, dtype=float)
+    if HAVE_SCIPY:
+        return scipy.sparse.coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsr()
+    if n > DENSE_LIMIT: raise RuntimeError(BIG_NO_SCIPY % (n, DENSE_LIMIT))
+    flat = rows.astype(np.int64) * n + cols.astype(np.int64)
+    return np.bincount(flat, weights=vals, minlength=n * n).reshape(n, n)
+
+
+def _diag(K):
+    return np.asarray(K.diagonal()).ravel().copy()
+
+
+def _add_diag(K, d):
+    if HAVE_SCIPY: return (K + scipy.sparse.diags(d)).tocsr()
+    K = K.copy(); K[np.diag_indices(K.shape[0])] += d; return K
+
+
+def _sub(K, idx):
+    if HAVE_SCIPY: return K[idx][:, idx]
+    return K[np.ix_(idx, idx)]
+
+
+class _DenseSPD(object):
+    """Cholesky factor of a symmetric positive definite matrix (NumPy-only stand-in for splu)."""
+    def __init__(self, A):
+        n = A.shape[0]
+        try:
+            L = np.linalg.cholesky(A)
+        except np.linalg.LinAlgError:
+            raise RuntimeError("singular")
+        dg = np.diag(L) ** 2
+        if n and dg.min() < 1e-13 * dg.max(): raise RuntimeError("singular")
+        self.Linv = np.linalg.solve(L, np.eye(n))
+
+    def solve(self, b):
+        return self.Linv.T @ (self.Linv @ np.asarray(b, dtype=float))
+
+
+def _factor(Kff):
+    """Factorise the free-free stiffness matrix; RuntimeError if it is singular."""
+    if HAVE_SCIPY: return scipy.sparse.linalg.splu(Kff.tocsc())
+    return _DenseSPD(Kff)
+
+
+def _components(n, rows, cols):
+    """Connected components of an undirected graph (n nodes, edge lists): (count, label per node)."""
+    if HAVE_SCIPY:
+        G = scipy.sparse.coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
+        return scipy.sparse.csgraph.connected_components(G, directed=False)
+    parent = list(range(n))
+
+    def find(i):
+        root = i
+        while parent[root] != root: root = parent[root]
+        while parent[i] != root: parent[i], i = root, parent[i]
+        return root
+    for a, b in zip(rows, cols):
+        ra, rb = find(a), find(b)
+        if ra != rb: parent[ra] = rb
+    lab = np.array([find(i) for i in range(n)], dtype=np.int64)
+    if n == 0: return 0, lab
+    _, lab = np.unique(lab, return_inverse=True)
+    return int(lab.max()) + 1, lab
+
+
+class _Grid(object):
+    """Uniform-grid point index: nearest-point queries and close-pair counts without SciPy."""
+    def __init__(self, P, h=None):
+        P = np.asarray(P, dtype=float)
+        if P.ndim == 2 and P.shape[1] == 2: P = np.c_[P, np.zeros(len(P))]
+        self.P = P
+        if h is None:
+            ext = float(np.ptp(P, axis=0).max()) if len(P) else 1.0
+            h = 1.5 * ext / max(math.sqrt(len(P)), 1.0)
+        self.h = max(float(h), 1e-12)
+        self.cells = {}
+        for i, k in enumerate(np.floor(P / self.h).astype(np.int64).tolist()):
+            self.cells.setdefault(tuple(k), []).append(i)
+        self.kmin = np.floor(P.min(0) / self.h).astype(np.int64) if len(P) else np.zeros(3, np.int64)
+        self.kmax = np.floor(P.max(0) / self.h).astype(np.int64) if len(P) else np.zeros(3, np.int64)
+
+    def _ring(self, c, r):
+        if r == 0:
+            yield c; return
+        for dx in range(-r, r + 1):
+            for dy in range(-r, r + 1):
+                for dz in range(-r, r + 1):
+                    if max(abs(dx), abs(dy), abs(dz)) == r: yield (c[0] + dx, c[1] + dy, c[2] + dz)
+
+    def query(self, Q):
+        """(distance, index) of the nearest stored point for every query point."""
+        Q = np.asarray(Q, dtype=float)
+        if Q.ndim == 2 and Q.shape[1] == 2: Q = np.c_[Q, np.zeros(len(Q))]
+        dist = np.empty(len(Q)); near = np.empty(len(Q), dtype=np.int64)
+        for qi, q in enumerate(Q):
+            ca = np.floor(q / self.h).astype(np.int64); c = tuple(int(v) for v in ca)
+            rlim = int(max(np.max(np.abs(ca - self.kmin)), np.max(np.abs(self.kmax - ca)))) + 1
+            best_d, best_i, r = np.inf, -1, 0
+            while r <= rlim:
+                for cell in self._ring(c, r):
+                    ids = self.cells.get(cell)
+                    if not ids: continue
+                    d = np.sqrt(((self.P[ids] - q) ** 2).sum(1)); j = int(np.argmin(d))
+                    if d[j] < best_d: best_d, best_i = float(d[j]), ids[j]
+                if best_i >= 0 and best_d <= r * self.h: break
+                r += 1
+            dist[qi], near[qi] = best_d, best_i
+        return dist, near
+
+    def count_pairs(self, tol):
+        """Number of point pairs closer than tol (grid cell size must be >= tol)."""
+        n = 0
+        for i, p in enumerate(self.P):
+            c = tuple(int(v) for v in np.floor(p / self.h).astype(np.int64))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        ids = self.cells.get((c[0] + dx, c[1] + dy, c[2] + dz))
+                        if not ids: continue
+                        ids = [j for j in ids if j > i]
+                        if ids: n += int(np.sum(np.sqrt(((self.P[ids] - p) ** 2).sum(1)) <= tol))
+        return n
+
+
+def _nearest(P, Q):
+    """(distance, index into P) of the nearest point of P for every point of Q."""
+    if HAVE_SCIPY: return scipy.spatial.cKDTree(P).query(Q)
+    P = np.asarray(P, dtype=float); Q = np.asarray(Q, dtype=float)
+    if len(P) * len(Q) > 2e8: return _Grid(P).query(Q)
+    dist = np.empty(len(Q)); near = np.empty(len(Q), dtype=np.int64)
+    step = max(1, int(5e6 // max(len(P), 1)))
+    pp = (P ** 2).sum(1)
+    for s in range(0, len(Q), step):
+        q = Q[s:s + step]
+        d2 = (q ** 2).sum(1)[:, None] - 2.0 * (q @ P.T) + pp[None, :]
+        j = np.argmin(d2, axis=1)
+        near[s:s + step] = j; dist[s:s + step] = np.sqrt(((q - P[j]) ** 2).sum(1))
+    return dist, near
+
+
+def _count_close_pairs(P, tol):
+    if HAVE_SCIPY: return len(scipy.spatial.cKDTree(P).query_pairs(tol))
+    return _Grid(P, h=tol).count_pairs(tol)
+
+VERSION = "2.0.1"
 CCX_DEFAULT = r"C:/Program Files (x86)/bConverged/CalculiX/bin/ccx.bat"
 GRAV = 9.81
 RHO_AIR = 1.25
@@ -154,9 +315,6 @@ def read_context(node, geo):
 
 def check_connectivity(c):
     """Every connected piece must touch a support; duplicate (unfused) points are reported."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-    from scipy.spatial import cKDTree
     rows, cols, used = [], [], set()
     for pr in c.geo.prims():
         ids = [v.point().number() for v in pr.vertices()]
@@ -165,14 +323,13 @@ def check_connectivity(c):
             for j in range(k + 1, len(ids)):
                 rows.append(ids[k]); cols.append(ids[j])
     if not rows: raise RuntimeError("No primitives (members / polygons / tets) found on input 1.")
-    G = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(c.n, c.n))
-    ncomp, lab = connected_components(G, directed=False)
+    ncomp, lab = _components(c.n, rows, cols)
     useds = set(used); used = sorted(used)
     comps = sorted({lab[i] for i in used})
     supc = {lab[s] for s in c.sup_nodes if s in useds}
     floating = [k for k in comps if k not in supc]
     P = c.V[used]; tol = 1e-4 * max(float(np.ptp(P, axis=0).max()), 1e-6)
-    ndup = len(cKDTree(P).query_pairs(tol))
+    ndup = _count_close_pairs(P, tol)
     off = [s for s in c.sup_nodes if s not in useds]
     if off: c.warn.append("%d support points are not part of any member/polygon - they do nothing" % len(off))
     if floating:
@@ -328,9 +485,8 @@ def parse_frd(frd, n, V=None, tol=None):
     U = np.zeros((n, 3)); cntU = np.zeros(n); RF = np.zeros((n, 3))
     S_list = [[] for _ in range(n)]
     if V is not None:
-        from scipy.spatial import cKDTree
         ids = list(coords)
-        dist, near = cKDTree(V).query(np.array([coords[k] for k in ids]))
+        dist, near = _nearest(V, np.array([coords[k] for k in ids]))
         nmap = {k: j for k, j, dd in zip(ids, near, dist) if tol is None or dd <= tol}
     else:
         nmap = {k: k - 1 for k in coords if 1 <= k <= n}
@@ -465,7 +621,6 @@ def read_members(c):
 
 def tributary_weights(c, idx, step=None):
     """Tributary share of each loaded node: sample the plan rectangle and give each sample to the nearest node."""
-    from scipy.spatial import cKDTree
     P = c.V[idx]; P = P - np.outer(P @ c.gdir, c.gdir)
     _, _, vt = np.linalg.svd(P - P.mean(0), full_matrices=False)
     uv = np.c_[(P - P.mean(0)) @ vt[0], (P - P.mean(0)) @ vt[1]]
@@ -474,7 +629,7 @@ def tributary_weights(c, idx, step=None):
     gu = np.arange(lo[0] + step / 2, hi[0], step); gv = np.arange(lo[1] + step / 2, hi[1], step)
     if len(gu) == 0 or len(gv) == 0: return np.full(len(idx), 1.0 / len(idx))
     G = np.array(np.meshgrid(gu, gv)).reshape(2, -1).T
-    _, near = cKDTree(uv).query(G)
+    _, near = _nearest(uv, G)
     cnt = np.bincount(near, minlength=len(idx)).astype(float)
     return cnt / cnt.sum()
 
@@ -546,8 +701,6 @@ def _kg_local(P, L):
     return kg * (P / L)
 
 def frame_build(c, M, nseg):
-    from scipy.sparse import coo_matrix, diags
-    from scipy.sparse.linalg import splu
     E = c.mat["E"]; G = E / (2 * (1 + c.mat["nu"])); up = -c.gdir
     nodes = list(c.V); subs = []
     for mi, m in enumerate(M):
@@ -568,23 +721,23 @@ def frame_build(c, M, nseg):
         dofs = np.r_[6 * i:6 * i + 6, 6 * j:6 * j + 6]
         rows.append(np.repeat(dofs, 12)); cols.append(np.tile(dofs, 12)); vals.append(kg.ravel())
         cache.append((mi, dofs, kl, T, Rm, L))
-    K = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(ndof, ndof)).tocsr()
-    kmax = float(K.diagonal().max()) or 1.0
+    K = _assemble(rows, cols, vals, ndof)
+    kmax = float(_diag(K).max()) or 1.0
     spring = np.zeros(ndof)
     for p in list(c.pinned) + list(c.roller): spring[6 * p + 3:6 * p + 6] += 1e-9 * kmax
-    K = (K + diags(spring)).tocsr()
+    K = _add_diag(K, spring)
     fixed = set()
     for p in c.fixed: fixed.update(range(6 * p, 6 * p + 6))
     for p in c.pinned: fixed.update(range(6 * p, 6 * p + 3))
     for p in c.roller: fixed.update(6 * p + d for d in range(3) if d != c.roller_axis)
     free = np.array(sorted(set(range(ndof)) - fixed))
-    Kff = K[free][:, free]
-    dg = Kff.diagonal()
-    if np.any(dg == 0): Kff = Kff + diags((dg == 0) * 1e-6 * max(dg.max(), 1.0))
+    Kff = _sub(K, free)
+    dg = _diag(Kff)
+    if np.any(dg == 0): Kff = _add_diag(Kff, (dg == 0) * 1e-6 * max(dg.max(), 1.0))
     FB = Ctx()
-    FB.ndof, FB.K, FB.free, FB.Kff, FB.cache, FB.nseg = ndof, K, free, Kff.tocsc(), cache, nseg
+    FB.ndof, FB.K, FB.free, FB.Kff, FB.cache, FB.nseg = ndof, K, free, (Kff.tocsc() if HAVE_SCIPY else Kff), cache, nseg
     try:
-        FB.lu = splu(FB.Kff)
+        FB.lu = _factor(FB.Kff)
     except RuntimeError:
         raise RuntimeError("The frame is a mechanism (singular stiffness): it can move without resistance. "
                            "Check supports (at least one Fixed, or enough Pinned points) and that joints are fused.")
@@ -612,9 +765,43 @@ def frame_case(c, FB, M, F_nodal, qline):
     Fapp = Fg.reshape(-1, 6)[:, :3].sum(0)
     return u.reshape(-1, 6)[:c.n, :3], R, Eend, Fapp
 
+def _lanczos_max(mv, n, kmax=400, tol=1e-10):
+    """Largest eigenvalue of a symmetric operator (Lanczos, full reorthogonalisation); None if not converged."""
+    if n <= 60: return None
+    rng = np.random.RandomState(7)
+    q = rng.standard_normal(n); q /= np.linalg.norm(q)
+    Q = np.zeros((min(kmax, n) + 1, n)); Q[0] = q
+    al, be = [], []
+    last = None
+    for k in range(min(kmax, n)):
+        w = mv(Q[k])
+        a = float(Q[k] @ w); al.append(a)
+        w = w - a * Q[k] - (be[-1] * Q[k - 1] if k else 0.0)
+        w -= Q[:k + 1].T @ (Q[:k + 1] @ w)                 # full reorthogonalisation
+        b = float(np.linalg.norm(w))
+        T = np.diag(al) + (np.diag(be, 1) + np.diag(be, -1) if be else 0.0)
+        th, S = np.linalg.eigh(T)
+        top = float(th[-1]); resid = abs(b * S[-1, -1])
+        if k >= 10 and resid <= tol * max(abs(top), 1e-30) and last is not None and abs(top - last) <= tol * max(abs(top), 1e-30):
+            return top
+        last = top
+        if b < 1e-14 * max(abs(top), 1.0): return top      # invariant subspace found: exact
+        be.append(b); Q[k + 1] = w / b
+    return None
+
+
 def _max_eig(A, Kff, lu=None):
     """Largest eigenvalue mu of A x = mu Kff x (Kff positive definite). Dense for small systems."""
     n = A.shape[0]
+    if not HAVE_SCIPY:
+        lu = lu if isinstance(lu, _DenseSPD) else _DenseSPD(np.asarray(Kff))
+        A = np.asarray(A); Li = lu.Linv
+        mv = lambda x: Li @ (A @ (Li.T @ x))           # C = L^-1 A L^-T, symmetric, same eigenvalues
+        mu = _lanczos_max(mv, n)
+        if mu is None:                                  # not converged: exact dense fallback
+            C = Li @ A @ Li.T
+            mu = float(np.linalg.eigvalsh(0.5 * (C + C.T)).max())
+        return mu
     if n <= 400:
         from scipy.linalg import eigh
         mu = eigh(A.toarray(), Kff.toarray(), eigvals_only=True)
@@ -627,8 +814,6 @@ def _max_eig(A, Kff, lu=None):
 
 def frame_alpha(FB, Eend):
     """Elastic critical load factor alpha_cr for the member forces in Eend (None if it cannot be computed)."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.linalg import eigsh, LinearOperator
     rows, cols, vals = [], [], []
     anycomp = False
     for s, (mi, dofs, kl, T, Rm, L) in enumerate(FB.cache):
@@ -638,8 +823,9 @@ def frame_alpha(FB, Eend):
         kg = T.T @ _kg_local(P, L) @ T
         rows.append(np.repeat(dofs, 12)); cols.append(np.tile(dofs, 12)); vals.append(kg.ravel())
     if not anycomp: return float("inf")
-    Kg = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(FB.ndof, FB.ndof)).tocsr()
-    A = -(Kg[FB.free][:, FB.free]).tocsc()
+    Kg = _assemble(rows, cols, vals, FB.ndof)
+    A = -_sub(Kg, FB.free)
+    if HAVE_SCIPY: A = A.tocsc()
     try:
         mu = _max_eig(A, FB.Kff, FB.lu)
         return 1.0 / mu if mu > 1e-12 else float("inf")
@@ -648,8 +834,6 @@ def frame_alpha(FB, Eend):
 
 def truss_alpha(c, M, Nmem):
     """Global elastic critical factor of a pin-jointed truss (member buckling is checked separately by chi)."""
-    from scipy.sparse import coo_matrix, diags
-    from scipy.sparse.linalg import eigsh, splu, LinearOperator
     if not np.any(np.asarray(Nmem) < 0): return float("inf")
     nd = 3 * c.n
     rk, ck, vk, rg, cg, vg = [], [], [], [], [], []
@@ -661,15 +845,16 @@ def truss_alpha(c, M, Nmem):
         for blk, rr, cc, vv in ((k, rk, ck, vk), (g, rg, cg, vg)):
             B = np.block([[blk, -blk], [-blk, blk]])
             rr.append(np.repeat(dofs, 6)); cc.append(np.tile(dofs, 6)); vv.append(B.ravel())
-    K = coo_matrix((np.concatenate(vk), (np.concatenate(rk), np.concatenate(ck))), shape=(nd, nd)).tocsr()
-    Kg = coo_matrix((np.concatenate(vg), (np.concatenate(rg), np.concatenate(cg))), shape=(nd, nd)).tocsr()
+    K = _assemble(rk, ck, vk, nd)
+    Kg = _assemble(rg, cg, vg, nd)
     fixed = set()
     for p in list(c.fixed) + list(c.pinned): fixed.update(range(3 * p, 3 * p + 3))
     for p in c.roller: fixed.update(3 * p + d for d in range(3) if d != c.roller_axis)
     free = np.array(sorted(set(range(nd)) - fixed))
-    Kff = K[free][:, free]
-    Kff = (Kff + diags(np.full(len(free), 1e-9 * max(Kff.diagonal().max(), 1.0)))).tocsc()
-    A = -(Kg[free][:, free]).tocsc()
+    Kff = _sub(K, free)
+    Kff = _add_diag(Kff, np.full(len(free), 1e-9 * max(_diag(Kff).max(), 1.0)))
+    A = -_sub(Kg, free)
+    if HAVE_SCIPY: Kff, A = Kff.tocsc(), A.tocsc()
     try:
         mu = _max_eig(A, Kff)
         return 1.0 / mu if mu > 1e-12 else float("inf")
