@@ -50,16 +50,21 @@ large frame and truss models. The engine source is in [`src/hardhat_engine.py`](
 **Hand calculations.** 24 textbook and hand-calculation cases (beams, columns, plates, trusses, wind,
 timber) all agree within 4.2 %, most within 1 %; see section 11 of the [user guide](docs/Hardhat_User_Guide.pdf).
 
-**Independent solver.** Four example models were rebuilt in [OpenSees](https://opensees.berkeley.edu)
-and solved independently. Displacements, reactions and member forces agree within 0.05 % across every
-node, member and load case; buckling factors agree within 0.7 %.
+**Independent solver.** Eight models were rebuilt in [OpenSees](https://opensees.berkeley.edu)
+and solved independently. For frames and trusses, displacements, reactions and member forces agree within
+0.05 % across every node, member and load case, and buckling factors within 0.7 %. For shells, largest
+displacements agree within 2.3 %, and within 5 % on the Kresge dome, whose point supports sit in thick edge strips.
 
-| Model | Displacements and forces | Buckling factor α_cr (Hardhat / OpenSees) |
+| Model | Result | Hardhat / OpenSees |
 |---|---|---|
-| Two-storey steel frame, 90 members | identical | 33.87 / 33.81 |
-| Simply supported beam, 10 members | identical | no compression |
-| Warren truss bridge, 139 members | within 0.003 % | 85.79 / 85.21 |
-| Lattice tower, 170 members | within 0.04 % | 128.78 / 128.54 |
+| Two-storey steel frame, 90 members | displacements and forces identical; α_cr | 33.87 / 33.81 |
+| Simply supported beam, 10 members | displacements and forces identical | no compression |
+| Warren truss bridge, 139 members | within 0.003 %; α_cr | 85.79 / 85.21 |
+| Lattice tower, 170 members | within 0.04 %; α_cr | 128.78 / 128.54 |
+| Steel plate, 400 quads | largest displacement | 33.93 / 33.86 mm |
+| Cylindrical vault, 750 quads | largest displacement | 4.98 / 5.10 mm |
+| Isler shell (Deitingen), 1,024 triangles | largest displacement | 5.84 / 5.93 mm |
+| Kresge Auditorium, 2,916 triangles | largest deflection, self-weight | 260 / 248 mm |
 
 Full table, scripts and data to re-run it: [`verification/`](verification/README.md).
 

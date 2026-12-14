@@ -1,9 +1,9 @@
 """
-HARDHAT v2.0.1  -  structural analyzer for Houdini (structural_analyzer.py)
+HARDHAT v2.0.2  -  structural analyzer for Houdini (structural_analyzer.py)
 Author: Ibrahim Alrashed  |  engine: CalculiX + built-in 3D frame solver
 
 Types  : 0 TRUSS (CalculiX T3D2) | 1 BEAM/FRAME (built-in 12-dof frame solver)
-         2 SHELL (CalculiX S4/S3)  | 3 SOLID (CalculiX C3D10)
+         2 SHELL (CalculiX S8R/S6) | 3 SOLID (CalculiX C3D10)
 Cases  : D dead (self-weight + extra dead), L live (area load, load objects, 'force'), W wind.
 ULS    : EN 1990 eq. 6.10 - envelope of every combination: live leading, wind leading,
          wind in both directions, dead favourable (1.0).
@@ -179,7 +179,7 @@ def _count_close_pairs(P, tol):
     if HAVE_SCIPY: return len(scipy.spatial.cKDTree(P).query_pairs(tol))
     return _Grid(P, h=tol).count_pairs(tol)
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 CCX_DEFAULT = r"C:/Program Files (x86)/bConverged/CalculiX/bin/ccx.bat"
 GRAV = 9.81
 RHO_AIR = 1.25
@@ -1131,7 +1131,7 @@ def analyse_shell(c, wd, ccx):
             out[a] += 0.5 * A[mi]; out[b] += 0.5 * A[mi]
         return out
     U, S, R, Fapp = {}, {}, {}, {}
-    tol = max(0.75 * t, 1e-6)
+    tol = max(0.75 * max(tf), 1e-6)            # thickest face: offset top/bottom nodes must map back
     try:
         for k in "DLW":
             Fapp[k] = F[k].sum(0)
