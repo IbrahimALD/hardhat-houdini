@@ -1,5 +1,7 @@
 # Hardhat — structural analysis inside Houdini
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25189375.svg)](https://doi.org/10.5281/zenodo.25189375)
+
 **Free.** Hardhat checks whether a structure holds, directly on Houdini geometry:
 trusses, beams and frames, shells and solids. Drop it on your model, mark the
 supports, set the loads and read the verdict: **HOLDS**, **TOO FLEXIBLE** or **FAILS**, and why.
