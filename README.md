@@ -45,8 +45,26 @@ large frame and truss models. The engine source is in [`src/hardhat_engine.py`](
 3. Results are written back as point attributes (`stress_MPa`, `disp`, `util`), shown as a colour map
    with the deformed shape, plus a full report.
 
-The engine was checked against 24 textbook and hand-calculation cases (beams, columns, plates,
-trusses, wind, timber); see section 11 of the [user guide](docs/Hardhat_User_Guide.pdf).
+## Verification
+
+**Hand calculations.** 24 textbook and hand-calculation cases (beams, columns, plates, trusses, wind,
+timber) all agree within 4.2 %, most within 1 %; see section 11 of the [user guide](docs/Hardhat_User_Guide.pdf).
+
+**Independent solver.** Four example models were rebuilt in [OpenSees](https://opensees.berkeley.edu)
+and solved independently. Displacements, reactions and member forces agree within 0.05 % across every
+node, member and load case; buckling factors agree within 0.7 %.
+
+| Model | Displacements and forces | Buckling factor α_cr (Hardhat / OpenSees) |
+|---|---|---|
+| Two-storey steel frame, 90 members | identical | 33.87 / 33.81 |
+| Simply supported beam, 10 members | identical | no compression |
+| Warren truss bridge, 139 members | within 0.003 % | 85.79 / 85.21 |
+| Lattice tower, 170 members | within 0.04 % | 128.78 / 128.54 |
+
+Full table, scripts and data to re-run it: [`verification/`](verification/README.md).
+
+**Published analysis.** Kresge Auditorium deflections within 13–14 % of a published professional
+finite-element analysis (see Case studies below).
 
 ## Install
 
