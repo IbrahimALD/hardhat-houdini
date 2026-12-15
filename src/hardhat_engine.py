@@ -1,5 +1,5 @@
 """
-HARDHAT v2.0.2  -  structural analyzer for Houdini (structural_analyzer.py)
+HARDHAT v2.0.3  -  structural analyzer for Houdini (structural_analyzer.py)
 Author: Ibrahim Alrashed  |  engine: CalculiX + built-in 3D frame solver
 
 Types  : 0 TRUSS (CalculiX T3D2) | 1 BEAM/FRAME (built-in 12-dof frame solver)
@@ -179,7 +179,7 @@ def _count_close_pairs(P, tol):
     if HAVE_SCIPY: return len(scipy.spatial.cKDTree(P).query_pairs(tol))
     return _Grid(P, h=tol).count_pairs(tol)
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 CCX_DEFAULT = r"C:/Program Files (x86)/bConverged/CalculiX/bin/ccx.bat"
 GRAV = 9.81
 RHO_AIR = 1.25
@@ -633,6 +633,103 @@ def tributary_weights(c, idx, step=None):
     cnt = np.bincount(near, minlength=len(idx)).astype(float)
     return cnt / cnt.sum()
 
+def _patch_uv(c, idx):
+    """Plan coordinates of points (projected along gravity, principal axes as in tributary_weights)."""
+    P = c.V[idx]; P = P - np.outer(P @ c.gdir, c.gdir)
+    _, _, vt = np.linalg.svd(P - P.mean(0), full_matrices=False)
+    return np.c_[(P - P.mean(0)) @ vt[0], (P - P.mean(0)) @ vt[1]]
+
+def _hull(uv):
+    """Convex hull (counter-clockwise) of 2D points, monotone chain."""
+    pts = sorted(set(map(tuple, np.round(np.asarray(uv, dtype=float), 9))))
+    if len(pts) < 3: return np.zeros((0, 2))
+    cr = lambda o, a, b: (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lo, up = [], []
+    for p in pts:
+        while len(lo) >= 2 and cr(lo[-2], lo[-1], p) <= 0: lo.pop()
+        lo.append(p)
+    for p in reversed(pts):
+        while len(up) >= 2 and cr(up[-2], up[-1], p) <= 0: up.pop()
+        up.append(p)
+    return np.array(lo[:-1] + up[:-1])
+
+def _poly_area(h):
+    if len(h) < 3: return 0.0
+    x, y = h[:, 0], h[:, 1]
+    return 0.5 * abs(float(x @ np.roll(y, -1) - y @ np.roll(x, -1)))
+
+def _inside_hull(G, h):
+    ok = np.ones(len(G), dtype=bool)
+    for i in range(len(h)):
+        a, b = h[i], h[(i + 1) % len(h)]
+        e = b - a
+        ok &= (e[0] * (G[:, 1] - a[1]) - e[1] * (G[:, 0] - a[0])) >= -1e-9 * max(float(np.hypot(*e)), 1e-12)
+    return ok
+
+def load_patches(c, lp, M):
+    """Split the loaded points into flat floors and sloped or curved roof surfaces.
+    A height level is a floor when its points are joined mainly by members at that level (columns and
+    hangers are ignored); every other loaded point belongs to a roof surface, and each connected surface
+    is loaded once on its plan outline. Before v2.0.3 every height level was loaded as its own floor,
+    which overloaded curved roofs many times over."""
+    lp = list(lp); lps = set(lp)
+    hgt = np.round((c.V[lp] @ -c.gdir) / 0.1) * 0.1
+    lev = dict(zip(lp, hgt))
+    flat, slope = {}, {}                        # member ends per point: level members / sloped members
+    for m in M:
+        a, b = m["a"], m["b"]
+        if a not in lps or b not in lps: continue
+        d = c.V[b] - c.V[a]; L = float(np.linalg.norm(d))
+        plan = float(np.linalg.norm(d - (d @ c.gdir) * c.gdir))
+        if lev[a] == lev[b]: tgt = flat
+        elif plan < 0.2 * L: continue           # columns and hangers do not join or split floors
+        else: tgt = slope
+        tgt[a] = tgt.get(a, 0) + 1; tgt[b] = tgt.get(b, 0) + 1
+    total = _poly_area(_hull(_patch_uv(c, lp))) if len(lp) >= 3 else 0.0
+    by_lev = {}
+    for p in lp: by_lev.setdefault(lev[p], []).append(p)
+    floors, rest = [], []
+    for L in sorted(by_lev):
+        idx = by_lev[L]
+        nf = sum(flat.get(p, 0) for p in idx); ns = sum(slope.get(p, 0) for p in idx)
+        if (len(idx) >= 3 and nf > 0 and nf >= 2 * ns
+                and _poly_area(_hull(_patch_uv(c, idx))) >= 0.05 * total):
+            floors.append(idx)
+        else:
+            rest.extend(idx)
+    if not rest: return floors
+    loc = {p: i for i, p in enumerate(rest)}
+    rows = [loc[m["a"]] for m in M if m["a"] in loc and m["b"] in loc]
+    cols = [loc[m["b"]] for m in M if m["a"] in loc and m["b"] in loc]
+    _, lab = _components(len(rest), rows, cols)
+    groups = {}
+    for p, l in zip(rest, lab): groups.setdefault(int(l), []).append(p)
+    surfaces, loose = [], []
+    for g in groups.values():
+        (surfaces if len(g) >= 3 else loose).append(g)
+    if loose:                                   # unconnected points: one patch per height level, as before
+        lv = {}
+        for g in loose:
+            for p in g: lv.setdefault(lev[p], []).append(p)
+        surfaces += list(lv.values())
+    return floors + surfaces
+
+def patch_area_weights(c, idx):
+    """Plan area of a load patch (its convex outline) and each node's tributary share of it."""
+    if len(idx) < 3: return 0.0, None
+    uv = _patch_uv(c, idx); h = _hull(uv); a_ = _poly_area(h)
+    if a_ <= 0: return 0.0, None
+    lo, hi = uv.min(0), uv.max(0)
+    step = max((hi - lo).max() / 200.0, 1e-3)
+    gu = np.arange(lo[0] + step / 2, hi[0], step); gv = np.arange(lo[1] + step / 2, hi[1], step)
+    if len(gu) == 0 or len(gv) == 0: return a_, np.full(len(idx), 1.0 / len(idx))
+    G = np.array(np.meshgrid(gu, gv)).reshape(2, -1).T
+    G = G[_inside_hull(G, h)]
+    if len(G) == 0: return a_, np.full(len(idx), 1.0 / len(idx))
+    _, near = _nearest(uv, G)
+    cnt = np.bincount(near, minlength=len(idx)).astype(float)
+    return a_, cnt / cnt.sum()
+
 def member_loads(c, M):
     """Nodal forces (n,6) and member line loads per case D/L/W."""
     F = {k: np.zeros((c.n, 6)) for k in "DLW"}
@@ -646,13 +743,10 @@ def member_loads(c, M):
     lp = c.load_pts
     c.area = 0.0
     if lp:
-        hgt = np.round((c.V[lp] @ -c.gdir) / 0.1) * 0.1      # one floor per height level
-        for lev in np.unique(hgt):
-            idx = [p_ for p_, h_ in zip(lp, hgt) if h_ == lev]
-            a_ = plan_area_of(c, idx)
+        for idx in load_patches(c, lp, M):                   # flat floors + sloped / curved roofs
+            a_, w = patch_area_weights(c, idx)
             if a_ <= 0: continue
             c.area += a_
-            w = tributary_weights(c, idx)
             for k, val in (("D", extra * GRAV), ("L", q_live * 1000.0)):
                 if val: F[k][idx, :3] += np.outer(w * val * a_, c.gdir)
     c.obj_info = apply_load_objects(c, F["L"], lp) if c.objs else []
