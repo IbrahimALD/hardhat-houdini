@@ -1,5 +1,5 @@
 """
-HARDHAT v2.0.3  -  structural analyzer for Houdini (structural_analyzer.py)
+HARDHAT v2.0.4  -  structural analyzer for Houdini (structural_analyzer.py)
 Author: Ibrahim Alrashed  |  engine: CalculiX + built-in 3D frame solver
 
 Types  : 0 TRUSS (CalculiX T3D2) | 1 BEAM/FRAME (built-in 12-dof frame solver)
@@ -179,7 +179,7 @@ def _count_close_pairs(P, tol):
     if HAVE_SCIPY: return len(scipy.spatial.cKDTree(P).query_pairs(tol))
     return _Grid(P, h=tol).count_pairs(tol)
 
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 CCX_DEFAULT = r"C:/Program Files (x86)/bConverged/CalculiX/bin/ccx.bat"
 GRAV = 9.81
 RHO_AIR = 1.25
@@ -658,24 +658,32 @@ def _poly_area(h):
     x, y = h[:, 0], h[:, 1]
     return 0.5 * abs(float(x @ np.roll(y, -1) - y @ np.roll(x, -1)))
 
-def _inside_hull(G, h):
+def _inside_hull(G, h, strict=False):
+    """Points inside a counter-clockwise convex hull (strict: not on its edges)."""
     ok = np.ones(len(G), dtype=bool)
     for i in range(len(h)):
         a, b = h[i], h[(i + 1) % len(h)]
-        e = b - a
-        ok &= (e[0] * (G[:, 1] - a[1]) - e[1] * (G[:, 0] - a[0])) >= -1e-9 * max(float(np.hypot(*e)), 1e-12)
+        e = b - a; le = max(float(np.hypot(*e)), 1e-12)
+        cr = e[0] * (G[:, 1] - a[1]) - e[1] * (G[:, 0] - a[0])
+        ok &= (cr > 1e-6 * le * le) if strict else (cr >= -1e-9 * le)
     return ok
+
+def _plan_axes(c):
+    g = c.gdir
+    ref = np.array([1.0, 0, 0]) if abs(g[0]) < 0.9 else np.array([0, 0, 1.0])
+    a1 = _unit(ref - (ref @ g) * g)
+    return a1, np.cross(g, a1)
 
 def load_patches(c, lp, M):
     """Split the loaded points into flat floors and sloped or curved roof surfaces.
     A height level is a floor when its points are joined mainly by members at that level (columns and
-    hangers are ignored); every other loaded point belongs to a roof surface, and each connected surface
-    is loaded once on its plan outline. Before v2.0.3 every height level was loaded as its own floor,
+    hangers are ignored) and it is not the edge ring of a roof; every other loaded point belongs to a roof
+    surface, and each connected surface is loaded once on its plan outline. Before v2.0.3 every height level was loaded as its own floor,
     which overloaded curved roofs many times over."""
     lp = list(lp); lps = set(lp)
     hgt = np.round((c.V[lp] @ -c.gdir) / 0.1) * 0.1
     lev = dict(zip(lp, hgt))
-    flat, slope = {}, {}                        # member ends per point: level members / sloped members
+    flat, slope, links = {}, {}, []             # member ends per point: level members / sloped members
     for m in M:
         a, b = m["a"], m["b"]
         if a not in lps or b not in lps: continue
@@ -683,7 +691,7 @@ def load_patches(c, lp, M):
         plan = float(np.linalg.norm(d - (d @ c.gdir) * c.gdir))
         if lev[a] == lev[b]: tgt = flat
         elif plan < 0.2 * L: continue           # columns and hangers do not join or split floors
-        else: tgt = slope
+        else: tgt = slope; links.append((a, b))
         tgt[a] = tgt.get(a, 0) + 1; tgt[b] = tgt.get(b, 0) + 1
     total = _poly_area(_hull(_patch_uv(c, lp))) if len(lp) >= 3 else 0.0
     by_lev = {}
@@ -697,6 +705,22 @@ def load_patches(c, lp, M):
             floors.append(idx)
         else:
             rest.extend(idx)
+    # A level whose sloped members climb to roof points inside its own outline is the edge of a dome or
+    # pitched roof, not a floor: hand it back to the roof surface (repeat, rings can be nested).
+    a1, a2 = _plan_axes(c)
+    changed = True
+    while changed and floors and rest:
+        changed = False; rs = set(rest)
+        for F in list(floors):
+            fs = set(F)
+            tg = {q for a, b in links for p, q in ((a, b), (b, a)) if p in fs and q in rs}
+            if not tg: continue
+            h = _hull(np.c_[c.V[F] @ a1, c.V[F] @ a2])
+            if len(h) < 3: continue
+            T = np.array(sorted(tg))
+            inside = _inside_hull(np.c_[c.V[T] @ a1, c.V[T] @ a2], h, strict=True)
+            if inside.mean() >= 0.5:
+                floors.remove(F); rest.extend(F); changed = True
     if not rest: return floors
     loc = {p: i for i, p in enumerate(rest)}
     rows = [loc[m["a"]] for m in M if m["a"] in loc and m["b"] in loc]
