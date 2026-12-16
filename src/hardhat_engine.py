@@ -1,5 +1,5 @@
 """
-HARDHAT v2.0.4  -  structural analyzer for Houdini (structural_analyzer.py)
+HARDHAT v2.0.5  -  structural analyzer for Houdini (structural_analyzer.py)
 Author: Ibrahim Alrashed  |  engine: CalculiX + built-in 3D frame solver
 
 Types  : 0 TRUSS (CalculiX T3D2) | 1 BEAM/FRAME (built-in 12-dof frame solver)
@@ -179,7 +179,7 @@ def _count_close_pairs(P, tol):
     if HAVE_SCIPY: return len(scipy.spatial.cKDTree(P).query_pairs(tol))
     return _Grid(P, h=tol).count_pairs(tol)
 
-VERSION = "2.0.4"
+VERSION = "2.0.5"
 CCX_DEFAULT = r"C:/Program Files (x86)/bConverged/CalculiX/bin/ccx.bat"
 GRAV = 9.81
 RHO_AIR = 1.25
@@ -1086,8 +1086,48 @@ def _envelope_members(c, M, Nk, kbuck, beam=None):
                         m.update(util=u, N=float(N), Ms=float(Ms[i]), Mw=float(Mw[i]), V=float(max(Vs[i], Vw[i])),
                                  mode=info["mode"], combo=combo_label(t))
 
+def truss_mechanism_check(c, M):
+    """Stop with a clear message if a pin-jointed truss can move without resistance (a mechanism),
+    instead of solving a singular system and reporting meaningless forces and deflections."""
+    nd = 3 * c.n
+    rk, ck, vk, used = [], [], [], set()
+    for m in M:
+        e = m["e"]; k = c.mat["E"] * m["sp"]["A"] / m["L"] * np.outer(e, e)
+        dofs = np.r_[3 * m["a"]:3 * m["a"] + 3, 3 * m["b"]:3 * m["b"] + 3]
+        rk.append(np.repeat(dofs, 6)); ck.append(np.tile(dofs, 6)); vk.append(np.block([[k, -k], [-k, k]]).ravel())
+        used.update((m["a"], m["b"]))
+    K = _assemble(rk, ck, vk, nd)
+    fixed = set()
+    for p in list(c.fixed) + list(c.pinned): fixed.update(range(3 * p, 3 * p + 3))
+    for p in c.roller: fixed.update(3 * p + d for d in range(3) if d != c.roller_axis)
+    free = np.array(sorted(d for d in set(range(nd)) - fixed if d // 3 in used))
+    if len(free) == 0: return
+    Kff = _sub(K, free)
+    kmax = max(float(_diag(Kff).max()), 1e-30)
+    Kr = _add_diag(Kff, np.full(len(free), 1e-9 * kmax))      # tiny springs keep the matrix invertible
+    try:
+        if HAVE_SCIPY and len(free) > 600:
+            from scipy.sparse.linalg import eigsh
+            lam, vec = eigsh(Kr.tocsc(), k=1, sigma=0, which="LM")
+        elif len(free) <= 1500:
+            A = Kr.toarray() if HAVE_SCIPY else np.asarray(Kr)
+            lam, vec = np.linalg.eigh(A)
+        else:
+            return                                              # too large to check without SciPy
+    except Exception:
+        return
+    if lam[0] > 1e-8 * kmax: return                             # stiff in every direction: not a mechanism
+    u = np.zeros(nd); u[free] = vec[:, 0]
+    p = int(np.argmax(np.linalg.norm(u.reshape(-1, 3), axis=1)))
+    x, y, z = c.geo.points()[p].position()
+    raise RuntimeError("The truss is a mechanism: with pin joints it can move without resistance "
+                       "(largest movement at point %d, near %.2f, %.2f, %.2f). A truss needs triangulated "
+                       "panels and enough supports. Use Beam / Frame for rigid joints, add diagonals, "
+                       "or add supports" % (p, x, y, z))
+
 def analyse_truss(c, wd, ccx):
     M = read_members(c)
+    truss_mechanism_check(c, M)
     F6, qline = member_loads(c, M)
     for k in "DLW": lump_line_loads(F6[k], qline[k])
     secs = {}

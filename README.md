@@ -80,14 +80,22 @@ TRUSS, SHELL and SOLID also need the free CalculiX solver (BEAM/FRAME needs noth
 - Linux: `apt install calculix-ccx`
 - macOS: `brew install calculix-ccx`
 
-**Steps:**
+**Steps (Houdini package, recommended):**
 
-1. Download this repository (or the zip from Releases) and unzip it anywhere.
-2. In Houdini: **Assets > Install Asset Library...** and pick `otls/hardhat.hda`.
-3. In a SOP network press **Tab** and type **Hardhat**.
+1. Download `Hardhat_vX.Y.Z.zip` from [Releases](https://github.com/IbrahimALD/hardhat-houdini/releases) and unzip it.
+2. Copy `Hardhat.json` **and** the `Hardhat` folder, side by side, into the `packages` folder of your
+   Houdini user folder (create it if it does not exist), for example `Documents/houdini19.0/packages`
+   on Windows, `~/houdini19.0/packages` on Linux or `~/Library/Preferences/houdini/19.0/packages` on macOS.
+3. Start Houdini. In a SOP network press **Tab** and type **Hardhat**. A **Hardhat** shelf (nodes,
+   examples, user guide) can be added with the **+** on the shelf bar.
 4. On the **Solver** tab leave *CalculiX Executable* empty and press **Check CalculiX**.
    It searches the usual install places and the system PATH. Only if it says "not found",
    point it at your `ccx.exe` / `ccx.bat`.
+
+To update, replace `Hardhat.json` and the `Hardhat` folder. To remove Hardhat, delete them.
+
+**Without the package:** download this repository and use **Assets > Install Asset Library...**
+to pick `otls/hardhat.hda`.
 
 Open `examples/Hardhat_Examples.hip` for seven ready-made examples (truss tower, truss bridge,
 beam, two-storey frame, steel plate, shell vault, concrete pier).
