@@ -32,7 +32,7 @@ problems caught early, before a full engineering model exists.
 
 ## How it works
 
-Hardhat is a Houdini Digital Asset with a structural engine written in Python
+Hardhat is a Houdini plugin: a package with two nodes (the Analyzer and the Load helper) and a structural engine written in Python
 (Houdini's own Python and NumPy; nothing extra to install). If SciPy is available it is used to speed up
 large frame and truss models. The engine source is in [`src/hardhat_engine.py`](src/hardhat_engine.py).
 
@@ -105,7 +105,8 @@ beam, two-storey frame, steel plate, shell vault, concrete pier).
 1. Model in metres, or set **Model Units** (cm / mm / ft / in).
 2. Gravity is −Y. For a Z-up model set *Gravity direction* to (0, 0, −1).
 3. Put a **Fuse SOP** before Hardhat: joints must share points.
-4. Truss/beam = 2-point lines; shell = quads or triangles (15–20 across the span); solid = Tet Conform mesh.
+4. Truss/beam = 2-point lines; shell = quads or triangles (15–20 across the span); solid = tet mesh
+   (Tet Conform in Houdini 19.5+, Tetrahedralize in 19.0).
 5. Supports are **point groups**, and every connected piece needs one.
 
 ## Case studies

@@ -1,5 +1,5 @@
 """
-HARDHAT v2.0.5  -  structural analyzer for Houdini (structural_analyzer.py)
+HARDHAT v2.0.6  -  structural analyzer for Houdini (structural_analyzer.py)
 Author: Ibrahim Alrashed  |  engine: CalculiX + built-in 3D frame solver
 
 Types  : 0 TRUSS (CalculiX T3D2) | 1 BEAM/FRAME (built-in 12-dof frame solver)
@@ -75,8 +75,24 @@ class _DenseSPD(object):
 
 def _factor(Kff):
     """Factorise the free-free stiffness matrix; RuntimeError if it is singular."""
-    if HAVE_SCIPY: return scipy.sparse.linalg.splu(Kff.tocsc())
+    if HAVE_SCIPY:   # symmetric ordering + no pivoting: same result, far less fill-in on large models
+        return scipy.sparse.linalg.splu(Kff.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                                        options=dict(SymmetricMode=True))
     return _DenseSPD(Kff)
+
+
+# ---- progress / interrupt (Houdini's Esc dialog on long solves)
+_OP = None
+LAST_WARN = []
+
+def _stage(msg, frac=None):
+    """Report progress on long analyses; raises hou.OperationInterrupted if the user presses Esc."""
+    if _OP is None: return
+    try:
+        _OP.updateLongProgress(frac if frac is not None else -1.0, msg)
+    except Exception as e:
+        if e.__class__.__name__ == "OperationInterrupted": raise
+
 
 
 def _components(n, rows, cols):
@@ -179,7 +195,7 @@ def _count_close_pairs(P, tol):
     if HAVE_SCIPY: return len(scipy.spatial.cKDTree(P).query_pairs(tol))
     return _Grid(P, h=tol).count_pairs(tol)
 
-VERSION = "2.0.5"
+VERSION = "2.0.6"
 CCX_DEFAULT = r"C:/Program Files (x86)/bConverged/CalculiX/bin/ccx.bat"
 GRAV = 9.81
 RHO_AIR = 1.25
@@ -260,6 +276,7 @@ def read_context(node, geo):
     c = Ctx()
     c.node, c.geo = node, geo
     c.warn = []
+    c.info = []
     c.type = int(_ev(node, "analysis_type", 0))
     mk = _ev(node, "material", "steel_s355")
     if mk == "custom":
@@ -309,9 +326,23 @@ def read_context(node, geo):
     else:
         c.span = 0.0
     ext = float(np.ptp(c.V, axis=0).max()) if c.n else 0.0
-    if ext > 3000: c.warn.append("Model is %.0f m across - check Units (Structure Type tab): is it modelled in cm or mm?" % ext)
+    if ext > 1000: c.warn.append("Model is %.0f m across - check Units (Structure Type tab): is it modelled in cm or mm?" % ext)
     if 0 < ext < 0.05: c.warn.append("Model is only %.3f m across - check Units (Structure Type tab)." % ext)
+    _zup_hint(c, node)
     return c
+
+def _zup_hint(c, node):
+    """Warn when a model looks Z-up but gravity is still Houdini's default -Y."""
+    g = _ev(node, "gravity_dir", (0.0, -1.0, 0.0))
+    if c.n < 2 or not c.sup_nodes or tuple(round(float(x), 6) for x in g) != (0.0, -1.0, 0.0): return
+    ext = np.ptp(c.V, axis=0); big = float(ext.max())
+    if big <= 0 or ext[2] < 0.2 * big: return
+    S = c.V[c.sup_nodes]; tol = 0.01 * big
+    at_zmin = bool(np.all(S[:, 2] <= c.V[:, 2].min() + tol))
+    at_ymin = ext[1] > tol and bool(np.all(S[:, 1] <= c.V[:, 1].min() + tol))
+    if at_zmin and not at_ymin:
+        c.warn.append("Model may be Z-up: every support sits at the lowest Z and the structure rises along Z, "
+                      "but Gravity Direction is (0, -1, 0). If Z is up, set Gravity Direction to (0, 0, -1) (Loads tab).")
 
 def check_connectivity(c):
     """Every connected piece must touch a support; duplicate (unfused) points are reported."""
@@ -456,6 +487,7 @@ def stability_verdict(c):
 
 # ---------------------------------------------------------------- CalculiX io -----------------
 def run_ccx(inp, ccx):
+    _stage("Running CalculiX: %s" % os.path.basename(os.path.dirname(inp)))
     ok, log, frd = _ccx_exec(inp, ccx_bin=ccx)
     if not ok: raise RuntimeError("CalculiX failed:\n" + log[-1500:])
     return frd
@@ -932,6 +964,7 @@ def _max_eig(A, Kff, lu=None):
 
 def frame_alpha(FB, Eend):
     """Elastic critical load factor alpha_cr for the member forces in Eend (None if it cannot be computed)."""
+    _stage("Buckling analysis (alpha_cr)")
     rows, cols, vals = [], [], []
     anycomp = False
     for s, (mi, dofs, kl, T, Rm, L) in enumerate(FB.cache):
@@ -1120,6 +1153,15 @@ def truss_mechanism_check(c, M):
     u = np.zeros(nd); u[free] = vec[:, 0]
     p = int(np.argmax(np.linalg.norm(u.reshape(-1, 3), axis=1)))
     x, y, z = c.geo.points()[p].position()
+    P = c.V[sorted(used)]; Pc = P - P.mean(0)
+    _, sv, vt = np.linalg.svd(Pc, full_matrices=False)
+    if len(sv) == 3 and sv[2] < 1e-6 * max(sv[0], 1e-12):
+        nrm = vt[2]; up_ = u.reshape(-1, 3)[p]
+        if abs(float(up_ @ nrm)) > 0.7 * float(np.linalg.norm(up_)):
+            raise RuntimeError("The truss is flat and can swing out of its own plane (largest movement at point %d, "
+                               "near %.2f, %.2f, %.2f): pin joints give a flat truss no sideways stiffness in 3D. "
+                               "Add sideways bracing (out-of-plane members or supports), or check it as Beam / Frame "
+                               "with Fixed supports." % (p, x, y, z))
     raise RuntimeError("The truss is a mechanism: with pin joints it can move without resistance "
                        "(largest movement at point %d, near %.2f, %.2f, %.2f). A truss needs triangulated "
                        "panels and enough supports. Use Beam / Frame for rigid joints, add diagonals, "
@@ -1188,7 +1230,7 @@ def _face_area_normal(V, f):
     P = V[f]; n = np.zeros(3)
     for i in range(1, len(f) - 1): n += np.cross(P[i] - P[0], P[i + 1] - P[0])
     a = np.linalg.norm(n) / 2
-    return a, (n / (2 * a) if a > 0 else n)
+    return a, (-n / (2 * a) if a > 0 else n)          # minus: Houdini's front face is wound clockwise
 
 def surface_loads(c, faces, open_surface, add):
     """Area loads and wind per face; add(case, face, total_force_vector) distributes them to nodes."""
@@ -1212,19 +1254,77 @@ def surface_loads(c, faces, open_surface, add):
                 fw = qp_at(c, c.V[f].mean(0)) * cp * a * (-cw); c.wind_total += fw
                 add("W", f, fw * c.wdir)
 
+def _orient_faces(c, raw):
+    """Make neighbouring faces agree (each shared edge traversed in opposite directions) and turn closed
+    surfaces outward. Inconsistent normals otherwise stiffen CalculiX shells and misplace area loads."""
+    owners = {}
+    for k, (f, _) in enumerate(raw):
+        for i in range(len(f)):
+            owners.setdefault(tuple(sorted((f[i], f[(i + 1) % len(f)]))), []).append(k)
+    def dir_of(f, a, b):
+        for i in range(len(f)):
+            if f[i] == a and f[(i + 1) % len(f)] == b: return 1
+            if f[i] == b and f[(i + 1) % len(f)] == a: return -1
+        return 0
+    seen = [False] * len(raw); fixed_n = 0; bad = 0
+    for s0 in range(len(raw)):
+        if seen[s0]: continue
+        seen[s0] = True; comp = [s0]; stack = [s0]; flips = []
+        while stack:
+            k = stack.pop(); f = raw[k][0]
+            for i in range(len(f)):
+                a, b = f[i], f[(i + 1) % len(f)]
+                sh = owners[tuple(sorted((a, b)))]
+                if len(sh) != 2: continue                      # boundary or non-manifold edge
+                j = sh[0] if sh[1] == k else sh[1]
+                same = dir_of(raw[j][0], a, b) == 1
+                if seen[j]:
+                    if same: bad += 1
+                    continue
+                if same: raw[j][0] = raw[j][0][::-1]; flips.append(j)
+                seen[j] = True; comp.append(j); stack.append(j)
+        if len(flips) * 2 > len(comp):                         # keep the majority's orientation
+            for k in comp: raw[k][0] = raw[k][0][::-1]
+            fixed_n += len(comp) - len(flips)
+        else:
+            fixed_n += len(flips)
+        closed = all(len(owners[tuple(sorted((raw[k][0][i], raw[k][0][(i + 1) % len(raw[k][0])])))]) == 2
+                     for k in comp for i in range(len(raw[k][0])))
+        if closed:                                             # signed volume: outward in Houdini's convention
+            vol = 0.0
+            for k in comp:
+                f = raw[k][0]; P = c.V[f]
+                for i in range(1, len(f) - 1): vol += float(P[0] @ np.cross(P[i], P[i + 1]))
+            if vol > 0:
+                for k in comp: raw[k][0] = raw[k][0][::-1]
+    if fixed_n: c.info.append("%d faces had normals opposite to their neighbours and were re-oriented automatically"
+                              % fixed_n)
+    if bad: c.warn.append("the surface cannot be oriented consistently (non-orientable or non-manifold mesh) - "
+                          "results near those edges may be wrong; clean the mesh")
+
 def analyse_shell(c, wd, ccx):
     """Quadratic shells: quads -> S8R, triangles -> S6 (mid-edge nodes added); accurate in bending on coarse meshes."""
     geo = c.geo
     t = float(_ev(c.node, "thickness_mm", 10.0)) / 1000.0
     has_t = geo.findPrimAttrib("thickness_mm") is not None
-    faces0, faces, tf = [], [], []
+    raw, ndeg = [], 0
+    amin = 1e-12 * max(float(np.ptp(c.V, axis=0).max()), 1e-6) ** 2
     for pr in geo.prims():
-        f = [v.point().number() for v in pr.vertices()]
-        if len(f) < 3: continue
+        f0 = [v.point().number() for v in pr.vertices()]
+        if len(f0) < 3: continue
+        f = [q for k, q in enumerate(f0) if q != f0[k - 1]]            # repeated corners collapse
+        if len(set(f)) < 3 or _face_area_normal(c.V, f)[0] <= amin:
+            ndeg += 1; continue
         tp = t
         if has_t:
             tv = float(pr.attribValue("thickness_mm"))
             if tv > 0: tp = tv / 1000.0
+        raw.append([f, tp])
+    if ndeg: c.warn.append("%d degenerate faces (zero area or repeated corners) were skipped - clean the mesh "
+                           "(Clean SOP / Fuse SOP)" % ndeg)
+    _orient_faces(c, raw)
+    faces0, faces, tf = [], [], []
+    for f, tp in raw:
         faces0.append(f)
         if len(f) <= 4: faces.append(f); tf.append(tp)
         else:
@@ -1370,7 +1470,8 @@ def analyse_solid(c, wd, ccx):
         ids = [v.point().number() for v in pr.vertices()]
         if len(ids) == 4 and pr.type().name() == "Tetrahedron": tets.append(ids)
     if not tets:
-        raise RuntimeError("SOLID needs a tetrahedral mesh. Put a 'Tet Conform' SOP before this node.")
+        raise RuntimeError("SOLID needs a tetrahedral mesh. Put a Tet Conform SOP (Houdini 19.5+) "
+                           "or a Tetrahedralize SOP (Houdini 19.0) before this node.")
     V = list(c.V); mid = {}
     def midnode(a, b):
         k = (min(a, b), max(a, b))
@@ -1523,10 +1624,12 @@ def run(node, geo, workdir="hardhat_job", ccx=CCX_DEFAULT):
     if t in (0, 1) and any(len(p.vertices()) != 2 for p in geo.prims()):
         raise RuntimeError("%s expects 2-point line members. This geometry has polygons - choose SHELL or SOLID." % TYPE_NAMES[t])
     check_connectivity(c)
+    _stage("Solving %s" % TYPE_NAMES[t], 0.2)
     if t == 0:   M, U = analyse_truss(c, workdir, ccx); res = None
     elif t == 1: M, U = analyse_beam(c, workdir, ccx); res = None
     elif t == 2: res, U = analyse_shell(c, workdir, ccx); M = None
     else:        res, U = analyse_solid(c, workdir, ccx); M = None
+    _stage("Writing results", 0.9)
     comb = lambda tt: tt[0] * U["D"] + tt[1] * U["L"] + tt[2] * U["W"]
     U_live = U["L"]
     U_sls = comb((1.0, 1.0, c.psiW))                                   # characteristic, live leading (display)
@@ -1563,6 +1666,8 @@ def run(node, geo, workdir="hardhat_job", ccx=CCX_DEFAULT):
         if geo.findGlobalAttrib(nm) is None: geo.addAttrib(hou.attribType.Global, nm, "")
         geo.setGlobalAttribValue(nm, val)
     with open(os.path.join(workdir, "results_log.txt"), "a") as fh: fh.write(report + "\n\n")
+    global LAST_WARN
+    LAST_WARN = [w for w in c.warn if w]
     return report, short, ok
 
 def _reaction_lines(c):
@@ -1666,7 +1771,7 @@ def build_report(c, M, res, U, U_live, U_sls, sway_cases):
         R.append(" Governing : %s %s at (%.1f, %.1f, %.1f) - %s, util %.0f%%" % (w["role"], w["sec"], mid[0], mid[1], mid[2], w["mode"], w["util"] * 100))
         R.append("             combination %s%s" % (w["combo"], "  (lateral restraint assumed)" if w["restrained"] else ""))
         worst_u = w["util"]; worst_what = w["role"]
-        if c.mat["kind"] == "concrete": c.warn.append("concrete members checked as UNREINFORCED (cracking) - reinforcement is not designed")
+        if c.mat["kind"] == "concrete": c.info.append("concrete members checked as UNREINFORCED (cracking) - reinforcement is not designed")
     else:
         m = c.mat
         sup = np.zeros(c.n, bool); sup[c.sup_nodes] = True
@@ -1712,7 +1817,10 @@ def build_report(c, M, res, U, U_live, U_sls, sway_cases):
     else:
         a_txt = ", ".join("%s %s" % (tg, ("%.1f" % a) if a not in (None, float("inf")) else "no compression") for tg, a in c.alpha)
         R.append("   Elastic critical factor alpha_cr : %s" % a_txt)
-        if c.stab_fail: R.append("   alpha_cr < 3: UNSTABLE - far too slender, second-order effects dominate")
+        if c.stab_fail and c.alpha_min < 0.1:
+            R.append("   alpha_cr ~ 0: UNSTABLE - the structure can move almost without resistance")
+            R.append("   (it can roll over, tip or swing sideways): add bracing, Fixed supports or more supports")
+        elif c.stab_fail: R.append("   alpha_cr < 3: UNSTABLE - far too slender, second-order effects dominate")
         elif c.amp > 1.0: R.append("   alpha_cr < 10: second-order effects included - all utilisations x %.2f" % c.amp)
         else: R.append("   alpha_cr >= 10: first-order analysis is adequate (EN 1993-1-1 5.2.1)")
     R.append("-" * W)
@@ -1736,7 +1844,7 @@ def build_report(c, M, res, U, U_live, U_sls, sway_cases):
     elif not defl_ok: overall = "HOLDS, BUT TOO FLEXIBLE"
     else: overall = "HOLDS - strength, stability and deflection OK"
     R.append(" OVERALL   : " + overall)
-    for w in c.warn:
+    for w in c.warn + getattr(c, "info", []):
         if w: R.append(" NOTE      : " + w)
     R.append(" Method    : linear-elastic static FE, design-stage check - NOT a certified structural design.")
     R.append(" Not covered: " + NOT_COVERED + ".")
@@ -1843,13 +1951,28 @@ def run_analysis(inner, hda):
     ccx = find_ccx(hda.evalParm("ccx_path"))
     if ccx is None and t != 1:
         raise RuntimeError(NO_CCX)
-    report, short, ok = run(hda, inner.geometry(), workdir=work_dir(hda), ccx=ccx or "ccx")
+    global _OP, LAST_WARN
+    LAST_WARN = []
+    with hou.InterruptableOperation("Hardhat analysis", long_operation_name="Hardhat structural analysis",
+                                    open_interrupt_dialog=True) as op:
+        _OP = op
+        try:
+            report, short, ok = run(hda, inner.geometry(), workdir=work_dir(hda), ccx=ccx or "ccx")
+        finally:
+            _OP = None
     print(report)
     try:
-        hda.setComment(short); hda.setGenericFlag(hou.nodeFlag.DisplayComment, True)
-        hou.ui.setStatusMessage(short, severity=hou.severityType.ImportantMessage if ok else hou.severityType.Warning)
+        note = ""
+        if LAST_WARN:                   # Houdini does not pass inner warnings up to the asset: show them here
+            w0 = LAST_WARN[0] if len(LAST_WARN[0]) <= 90 else LAST_WARN[0][:87] + "..."
+            note = "\nWARNING: " + w0 + ("  (+%d more, see report)" % (len(LAST_WARN) - 1) if len(LAST_WARN) > 1 else "")
+        hda.setComment(short + note); hda.setGenericFlag(hou.nodeFlag.DisplayComment, True)
+        hou.ui.setStatusMessage(short + (" | WARNING: see report" if LAST_WARN else ""),
+                                severity=hou.severityType.ImportantMessage if ok and not LAST_WARN else hou.severityType.Warning)
     except Exception:
         pass
+    if LAST_WARN:                       # geometry and report are already written; this adds the yellow badge
+        raise hou.NodeWarning("\n".join(LAST_WARN))
     return report, short, ok
 
 def _report(hda):
